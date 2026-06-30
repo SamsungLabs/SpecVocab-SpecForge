@@ -14,12 +14,16 @@
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
 #
+# SpecVocab modifications Copyright © 2026 Samsung Research.
+# Licensed under CC BY-NC-SA 4.0. Original portions remain under Apache 2.0.
+#
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
 import torch
@@ -27,13 +31,20 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers.cache_utils import DynamicCache
 
-from specforge.core.loss import LogSoftmaxLoss
+from specforge.core.loss import LogSoftmaxLoss, _compute_loss
 from specforge.modeling.draft import Eagle3DraftModel
 from specforge.utils import padding
 
 
 class Eagle3Model(nn.Module):
     pass
+
+
+@dataclass
+class EagleOutput:
+    losses: torch.Tensor
+    aux_losses: torch.Tensor | None
+    accuracies: torch.Tensor
 
 
 class OnlineEagle3Model(Eagle3Model):
@@ -53,6 +64,7 @@ class OnlineEagle3Model(Eagle3Model):
         draft_model: Eagle3DraftModel,
         length: int = 7,
         attention_backend="sdpa",
+        return_structured_output: bool = False,
     ):
         """
         Args:
@@ -64,6 +76,7 @@ class OnlineEagle3Model(Eagle3Model):
         self.draft_model = draft_model
         self.length = length
         self.attention_backend = attention_backend
+        self.return_structured_output = return_structured_output
 
     def forward(
         self,
@@ -75,7 +88,9 @@ class OnlineEagle3Model(Eagle3Model):
         past_key_values: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         position_ids: Optional[torch.Tensor] = None,
         **kwargs,
-    ) -> Tuple[List[torch.Tensor], List[torch.Tensor], List[torch.Tensor]]:
+    ) -> (
+        Tuple[List[torch.Tensor], List[torch.Tensor], List[torch.Tensor]] | EagleOutput
+    ):
         """
         Online eagle model trainer, modified from: https://github.com/SafeAILab/EAGLE/blob/main/eagle/traineagle3/cnets.py#L711
 
@@ -138,6 +153,7 @@ class OnlineEagle3Model(Eagle3Model):
         # Step 5: run TTT
         plosses = []
         vlosses = []
+        aux_losses = []
         acces = []
         if self.attention_backend == "sdpa":
             cache_hidden = [[], []]
@@ -169,9 +185,29 @@ class OnlineEagle3Model(Eagle3Model):
             hidden_states = hidden_states_out
 
             # Step 5.4: get logits
-            logits = self.draft_model.compute_logits(hidden_states)
+            speculator_logits = None
+            if hasattr(self.draft_model, "vocabulary_speculator"):
+                logits, speculator_logits = (
+                    self.draft_model.compute_logits_with_speculator(hidden_states)
+                )
+            else:
+                logits = self.draft_model.compute_logits(hidden_states)
 
-            # Step 5.5: record metrics first as we in-place modify logits
+            # Step 5.5: calculate loss
+            loss = _compute_loss(
+                logits=logits, target_p=target_p, position_mask=position_mask
+            )
+
+            aux_loss = None
+            if speculator_logits is not None:
+                aux_loss = _compute_loss(
+                    logits=speculator_logits,
+                    target_p=target_p,
+                    position_mask=position_mask,
+                )
+
+            # Step 5.6: record metrics
+            plosses.append(loss)
             with torch.no_grad():
                 acces.append(
                     _compute_metric_acc(
@@ -182,9 +218,8 @@ class OnlineEagle3Model(Eagle3Model):
                     )
                 )
 
-            # Step 5.6: calculate loss, in-place modifies logits!
-            loss = LogSoftmaxLoss.apply(logits, target_p, position_mask)
-            plosses.append(loss)
+            if aux_loss is not None:
+                aux_losses.append(aux_loss)
 
             if not is_last:
                 # Step 5.7: we need to update the loss mask
@@ -192,7 +227,15 @@ class OnlineEagle3Model(Eagle3Model):
                 position_mask = padding(position_mask, left=False)
                 loss_mask = padding(loss_mask, left=False)
                 # Flex attention mask shirnking is handled inside attention module
-        return plosses, vlosses, acces
+
+        if self.return_structured_output:
+            return EagleOutput(
+                losses=torch.stack(plosses),
+                aux_losses=torch.stack(aux_losses) if aux_losses else None,
+                accuracies=torch.tensor(acces, device=hidden_states.device),
+            )
+        else:
+            return plosses, vlosses, acces
 
 
 class OfflineEagle3Model(OnlineEagle3Model):
@@ -592,11 +635,16 @@ def _compute_target_p_padded(target, t2d, loss_mask, length):
 @torch.compile(dynamic=None)
 def _compute_target_p(target, t2d, loss_mask):
     target_head = target
-    target_max_token = target_head.argmax(-1)
-    target_mask = t2d[target_max_token]
-    target_mask = target_mask[..., None].int()
-    position_mask = target_mask * loss_mask
-    target_head = target_head[..., t2d]
+
+    if t2d is None:
+        position_mask = loss_mask
+    else:
+        target_max_token = target_head.argmax(-1)
+        target_mask = t2d[target_max_token]
+        target_mask = target_mask[..., None].int()
+        position_mask = target_mask * loss_mask
+        target_head = target_head[..., t2d]
+
     target_head = target_head.float()
     target_p = nn.Softmax(dim=2)(target_head)
     target_p = target_p.detach()

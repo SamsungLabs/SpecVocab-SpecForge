@@ -1,3 +1,6 @@
+# SpecVocab modifications Copyright © 2026 Samsung Research.
+# Licensed under CC BY-NC-SA 4.0. Original portions remain under the MIT License.
+
 import json
 import os
 from typing import Optional, Union
@@ -150,7 +153,8 @@ class AutoDraftModelConfig:
         with open(config_path, "r") as f:
             config = json.load(f)
 
-        if "tie_word_embeddings" in config:
+        draft_vocab_size = config.get("draft_vocab_size", None)
+        if draft_vocab_size is not None and "tie_word_embeddings" in config:
             print("Set draft model tie_word_embeddings to False")
             config["tie_word_embeddings"] = False
 
@@ -167,9 +171,5 @@ class AutoDraftModelConfig:
 
         if architecture not in cls._config_mapping:
             raise ValueError(f"Architecture {architecture} not supported")
-
-        # If draft_vocab_size is not in config or is None, set draft_vocab_size to vocab_size
-        if "draft_vocab_size" not in config or config["draft_vocab_size"] is None:
-            config["draft_vocab_size"] = config.get("vocab_size", None)
 
         return cls._config_mapping[architecture].from_dict(config)

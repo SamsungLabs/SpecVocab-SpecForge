@@ -1,3 +1,6 @@
+# SpecVocab modifications Copyright © 2026 Samsung Research.
+# Licensed under CC BY-NC-SA 4.0. Original portions remain under the MIT License.
+
 import glob
 import json
 import os
@@ -53,6 +56,15 @@ class TargetHead(nn.Module):
         index_json_path = glob.glob(glob_path)
 
         if len(index_json_path) == 0:
+            safetensors_paths = glob.glob(
+                os.path.join(self.model_path, "*.safetensors")
+            )
+            if len(safetensors_paths) == 1:
+                with safe_open(safetensors_paths[0], framework="pt") as f:
+                    lm_head = f.get_tensor(lm_head_key)
+                self.fc.weight.copy_(lm_head)
+                return
+
             raise FileNotFoundError(f"No index.json file found in {self.model_path}")
         if len(index_json_path) > 1:
             raise FileNotFoundError(

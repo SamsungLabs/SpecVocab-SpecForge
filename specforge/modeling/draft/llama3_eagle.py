@@ -1,4 +1,8 @@
+# SpecVocab modifications Copyright © 2026 Samsung Research.
+# Licensed under CC BY-NC-SA 4.0. Original portions remain under the MIT License.
+
 import math
+from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
 import torch
@@ -981,6 +985,40 @@ class LlamaDecoderLayer(nn.Module):
         return hidden_states
 
 
+@dataclass
+class VocabularySpeculatorConfig:
+    hidden_size: int
+    intermediate_size: int
+    num_candidate_tokens: int
+    vocab_size: int
+
+    @staticmethod
+    def from_dict(raw: dict, config: LlamaConfig):
+        config_dict = {
+            "hidden_size": config.hidden_size,
+            "vocab_size": config.vocab_size,
+        }
+        config_dict.update(raw)
+        return VocabularySpeculatorConfig(**config_dict)
+
+
+class VocabularySpeculator(nn.Module):
+    def __init__(self, config: VocabularySpeculatorConfig):
+        super().__init__()
+
+        self.down_proj = nn.Linear(
+            config.hidden_size, config.intermediate_size, bias=False
+        )
+        self.vocab_proj = nn.Linear(
+            config.intermediate_size, config.vocab_size, bias=False
+        )
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        hidden_states = self.down_proj(hidden_states)
+        hidden_states = self.vocab_proj(hidden_states)
+        return hidden_states
+
+
 class LlamaForCausalLMEagle3(Eagle3DraftModel):
 
     config_class = LlamaConfig
@@ -991,7 +1029,7 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
         self.quant_config = quant_config
 
         self.vocab_size = config.vocab_size
-        self.draft_vocab_size = config.draft_vocab_size
+        self.draft_vocab_size = getattr(config, "draft_vocab_size", None)
         self.embed_tokens = nn.Embedding(
             config.vocab_size, config.hidden_size, config.pad_token_id
         )
@@ -1007,13 +1045,26 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
             )
 
         self.norm = LlamaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.lm_head = nn.Linear(
-            config.hidden_size, config.draft_vocab_size, bias=False
-        )
 
-        # create vocab buffers
-        t2d = torch.ones(self.vocab_size, dtype=torch.bool)
-        d2t = torch.zeros(self.draft_vocab_size, dtype=torch.int64)
+        vocab_size = self.draft_vocab_size or self.vocab_size
+        self.lm_head = nn.Linear(config.hidden_size, vocab_size, bias=False)
+
+        vocabulary_speculator_dict = getattr(config, "vocabulary_speculator", None)
+        if vocabulary_speculator_dict is not None:
+            vocabulary_speculator_config = VocabularySpeculatorConfig.from_dict(
+                vocabulary_speculator_dict, config
+            )
+            self.vocabulary_speculator = VocabularySpeculator(
+                vocabulary_speculator_config
+            )
+
+        if self.draft_vocab_size is None:
+            t2d, d2t = None, None
+        else:
+            # create vocab buffers
+            t2d = torch.ones(self.vocab_size, dtype=torch.bool)
+            d2t = torch.zeros(self.draft_vocab_size, dtype=torch.int64)
+
         self.register_buffer("t2d", t2d)
         self.register_buffer("d2t", d2t)
 
@@ -1084,6 +1135,12 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         norm_hidden_states = self.norm(hidden_states)
         return self.lm_head(norm_hidden_states)
+
+    def compute_logits_with_speculator(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        hidden_states = self.norm(hidden_states)
+        return self.lm_head(hidden_states), self.vocabulary_speculator(hidden_states)
 
     def backbone(
         self,
